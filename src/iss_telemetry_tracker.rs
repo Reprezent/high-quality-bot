@@ -14,7 +14,7 @@ pub fn spawn(pool: PgPool) -> JoinHandle<()> {
 
         loop {
             match iss_telemetry::fetch_iss_urine_telemetry().await {
-                Ok(telemetry) => {
+                Ok(Some(telemetry)) => {
                     if let Err(error) = db::insert_iss_telemetry(&pool, &telemetry).await {
                         tracing::warn!(error = ?error, "failed to persist ISS telemetry sample");
                     } else {
@@ -26,6 +26,9 @@ pub fn spawn(pool: PgPool) -> JoinHandle<()> {
                             "recorded ISS telemetry sample"
                         );
                     }
+                }
+                Ok(None) => {
+                    tracing::debug!("ISS telemetry unavailable; skipping sample");
                 }
                 Err(error) => {
                     tracing::warn!(error = ?error, "failed to fetch ISS telemetry for tracking");

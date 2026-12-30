@@ -1,9 +1,8 @@
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use reqwest::Client;
 use std::time::Duration;
 
-const LIGHTSTREAMER_CREATE_SESSION_URL: &str =
-    "https://push.lightstreamer.com/lightstreamer/create_session.txt?LS_protocol=TLCP-2.5.0";
+const LIGHTSTREAMER_URL: &str = "https://push.lightstreamer.com/lightstreamer";
 const LIGHTSTREAMER_ADAPTER_SET: &str = "ISSLIVE";
 const LIGHTSTREAMER_CLIENT_ID: &str = "mgQkwtwdysogQz2BJ4Ji%20kOj2Bg";
 const SIGNAL_OK_STATUS_CLASS: &str = "24";
@@ -28,21 +27,39 @@ pub struct IssUrineTelemetry {
     pub signal_acquired: bool,
 }
 
-pub async fn fetch_iss_urine_telemetry() -> Result<IssUrineTelemetry> {
+/// Returns `None` when the feed accepts a subscription but provides no reading.
+pub async fn fetch_iss_urine_telemetry() -> Result<Option<IssUrineTelemetry>> {
     let client = Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
         .context("failed to build telemetry HTTP client")?;
 
-    let tank_raw = fetch_lightstreamer_snapshot(&client, URINE_TANK_ITEM, URINE_TANK_FIELD).await?;
-    let processor_raw =
-        fetch_lightstreamer_snapshot(&client, URINE_PROCESSOR_ITEM, URINE_PROCESSOR_FIELD).await?;
-    let waste_water_raw =
-        fetch_lightstreamer_snapshot(&client, WASTE_WATER_ITEM, WASTE_WATER_FIELD).await?;
-    let clean_water_raw =
-        fetch_lightstreamer_snapshot(&client, CLEAN_WATER_ITEM, CLEAN_WATER_FIELD).await?;
-    let signal_raw =
-        fetch_lightstreamer_snapshot(&client, SIGNAL_STATUS_ITEM, SIGNAL_STATUS_FIELD).await?;
+    let readings = [
+        (URINE_TANK_ITEM, URINE_TANK_FIELD),
+        (URINE_PROCESSOR_ITEM, URINE_PROCESSOR_FIELD),
+        (WASTE_WATER_ITEM, WASTE_WATER_FIELD),
+        (CLEAN_WATER_ITEM, CLEAN_WATER_FIELD),
+        (SIGNAL_STATUS_ITEM, SIGNAL_STATUS_FIELD),
+    ];
+    let mut values = readings.map(|_| String::new());
+    for ((item, field), value) in readings.into_iter().zip(&mut values) {
+        let Some(reading) = fetch_lightstreamer_snapshot(&client, LIGHTSTREAMER_URL, item, field)
+            .await
+            .with_context(|| {
+                format!("failed to fetch Lightstreamer snapshot for {item}/{field}")
+            })?
+        else {
+            return Ok(None);
+        };
+        *value = reading;
+    }
+    let [
+        tank_raw,
+        processor_raw,
+        waste_water_raw,
+        clean_water_raw,
+        signal_raw,
+    ] = values;
 
     let tank_percentage = tank_raw
         .parse::<f64>()
@@ -54,22 +71,64 @@ pub async fn fetch_iss_urine_telemetry() -> Result<IssUrineTelemetry> {
         .parse::<f64>()
         .with_context(|| format!("invalid clean water percentage: {clean_water_raw}"))?;
 
-    Ok(IssUrineTelemetry {
+    Ok(Some(IssUrineTelemetry {
         tank_percentage,
         waste_water_percentage,
         clean_water_percentage,
         processor_status: processor_status_label(&processor_raw),
         signal_acquired: signal_raw == SIGNAL_OK_STATUS_CLASS,
-    })
+    }))
 }
 
-async fn fetch_lightstreamer_snapshot(client: &Client, item: &str, field: &str) -> Result<String> {
+async fn fetch_lightstreamer_snapshot(
+    client: &Client,
+    base_url: &str,
+    item: &str,
+    field: &str,
+) -> Result<Option<String>> {
     let body = format!(
-        "LS_user=&LS_adapter_set={LIGHTSTREAMER_ADAPTER_SET}&LS_cid={LIGHTSTREAMER_CLIENT_ID}&LS_op=add&LS_subId=1&LS_group={item}&LS_schema={field}&LS_mode=MERGE&LS_snapshot=true&LS_polling=true&LS_polling_millis=5000"
+        "LS_user=&LS_adapter_set={LIGHTSTREAMER_ADAPTER_SET}&LS_cid={LIGHTSTREAMER_CLIENT_ID}&LS_op=add&LS_subId=1&LS_group={item}&LS_schema={field}&LS_mode=MERGE&LS_snapshot=true&LS_polling=true&LS_polling_millis=0"
     );
 
-    let response = client
-        .post(LIGHTSTREAMER_CREATE_SESSION_URL)
+    let payload = request_poll(client, base_url, "create_session", body).await?;
+    if let Some(value) =
+        parse_lightstreamer_poll(&payload).context("invalid create-session response")?
+    {
+        return Ok(Some(value));
+    }
+
+    let session_id = payload
+        .lines()
+        .find_map(|line| line.strip_prefix("CONOK,"))
+        .and_then(|line| line.split_once(','))
+        .map(|(id, _)| id)
+        .filter(|id| !id.is_empty())
+        .context("missing or malformed CONOK in create-session response")?;
+
+    // LS_idle_millis, not LS_polling_millis, lets the server wait for an update.
+    let bind_body =
+        format!("LS_session={session_id}&LS_polling=true&LS_polling_millis=0&LS_idle_millis=5000");
+    let bind_payload = request_poll(client, base_url, "bind_session", bind_body).await?;
+    let value = parse_lightstreamer_poll(&bind_payload).context("invalid bind response")?;
+    if value.is_none()
+        && !payload
+            .lines()
+            .chain(bind_payload.lines())
+            .any(|line| line == "SUBOK,1,1,1")
+    {
+        bail!("Lightstreamer did not acknowledge the snapshot subscription");
+    }
+    Ok(value)
+}
+
+async fn request_poll(
+    client: &Client,
+    base_url: &str,
+    endpoint: &str,
+    body: String,
+) -> Result<String> {
+    client
+        .post(format!("{base_url}/{endpoint}.txt?LS_protocol=TLCP-2.5.0"))
         .header(
             reqwest::header::CONTENT_TYPE,
             "application/x-www-form-urlencoded; charset=utf-8",
@@ -77,78 +136,41 @@ async fn fetch_lightstreamer_snapshot(client: &Client, item: &str, field: &str) 
         .body(body)
         .send()
         .await
-        .with_context(|| format!("failed to fetch Lightstreamer snapshot for {item}/{field}"))?;
-
-    let response = response
+        .with_context(|| format!("failed to send Lightstreamer {endpoint} request"))?
         .error_for_status()
-        .with_context(|| format!("Lightstreamer snapshot request failed for {item}/{field}"))?;
-
-    let payload = response
+        .with_context(|| format!("Lightstreamer {endpoint} request failed"))?
         .text()
         .await
-        .with_context(|| format!("failed to read Lightstreamer response for {item}/{field}"))?;
-
-    // If we got a LOOP directive without a U, line, the server wants us to
-    // rebind.  Extract the session ID and poll the bind endpoint once.
-    if !payload.lines().any(|l| l.starts_with("U,")) {
-        let session_id = parse_session_id(&payload)
-            .with_context(|| format!("no update and no session ID for {item}/{field}"))?;
-
-        let bind_url = format!(
-            "https://push.lightstreamer.com/lightstreamer/bind_session.txt?LS_protocol=TLCP-2.5.0"
-        );
-        let bind_body = format!("LS_session={session_id}&LS_polling=true&LS_polling_millis=5000");
-
-        let bind_resp = client
-            .post(&bind_url)
-            .header(
-                reqwest::header::CONTENT_TYPE,
-                "application/x-www-form-urlencoded; charset=utf-8",
-            )
-            .body(bind_body)
-            .send()
-            .await
-            .with_context(|| format!("failed to bind session for {item}/{field}"))?
-            .error_for_status()
-            .with_context(|| format!("bind session request failed for {item}/{field}"))?
-            .text()
-            .await
-            .with_context(|| format!("failed to read bind response for {item}/{field}"))?;
-
-        return parse_lightstreamer_update(&bind_resp)
-            .with_context(|| format!("failed to parse bind response for {item}/{field}"));
-    }
-
-    parse_lightstreamer_update(&payload)
-        .with_context(|| format!("failed to parse Lightstreamer response for {item}/{field}"))
+        .with_context(|| format!("failed to read Lightstreamer {endpoint} response"))
 }
 
-fn parse_session_id(payload: &str) -> Result<String> {
-    let conok_line = payload
-        .lines()
-        .find(|line| line.starts_with("CONOK,"))
-        .ok_or_else(|| anyhow!("missing CONOK line"))?;
-
-    let parts: Vec<&str> = conok_line.split(',').collect();
-    if parts.len() < 2 {
-        bail!("malformed CONOK line: {conok_line}");
+fn parse_lightstreamer_poll(payload: &str) -> Result<Option<String>> {
+    let mut value = None;
+    let mut loop_received = false;
+    for line in payload.lines() {
+        let (kind, args) = line.split_once(',').unwrap_or((line, ""));
+        match kind {
+            "CONERR" | "END" | "ERROR" | "REQERR" => bail!("Lightstreamer returned {line}"),
+            "U" if value.is_none() => {
+                let raw = args
+                    .strip_prefix("1,1,")
+                    .map(str::trim)
+                    .filter(|raw| !raw.is_empty() && !raw.contains(','))
+                    .with_context(|| format!("malformed update line: {line}"))?;
+                value = Some(raw.to_owned());
+            }
+            "LOOP" => {
+                args.parse::<u64>()
+                    .with_context(|| format!("malformed loop line: {line}"))?;
+                loop_received = true;
+            }
+            _ => {}
+        }
     }
-
-    Ok(parts[1].to_string())
-}
-
-fn parse_lightstreamer_update(payload: &str) -> Result<String> {
-    let update_line = payload
-        .lines()
-        .find(|line| line.starts_with("U,"))
-        .ok_or_else(|| anyhow!("missing update line"))?;
-
-    let parts: Vec<&str> = update_line.split(',').collect();
-    if parts.len() <= 3 {
-        bail!("malformed update line: {update_line}");
+    if value.is_none() && !loop_received {
+        bail!("missing Lightstreamer update or LOOP directive");
     }
-
-    Ok(parts[3].trim().to_string())
+    Ok(value)
 }
 
 fn processor_status_label(raw_status: &str) -> String {
@@ -167,13 +189,96 @@ fn processor_status_label(raw_status: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_lightstreamer_update, processor_status_label};
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    const CREATE: &str = "CONOK,test-session,50000,0,*\r\nSUBOK,1,1,1\r\nLOOP,0\r\n";
 
     #[test]
     fn parses_update_line_value() {
-        let payload = "OK\nSessionId:abc\nU,1,1,27.00\n";
-        let value = parse_lightstreamer_update(payload).expect("expected update value");
-        assert_eq!(value, "27.00");
+        let payload = "CONOK,test-session,50000,0,*\r\nU,1,1,27.00\r\nLOOP,0\r\n";
+        let value = parse_lightstreamer_poll(payload).unwrap();
+        assert_eq!(value.as_deref(), Some("27.00"));
+    }
+
+    #[tokio::test]
+    async fn empty_bind_is_unavailable_but_delayed_update_is_returned() {
+        for (bind_response, expected) in [
+            ("CONOK,test-session,50000,5000,*\r\nLOOP,0\r\n", None),
+            (
+                "CONOK,test-session,50000,5000,*\r\nU,1,1,27.00\r\nLOOP,0\r\n",
+                Some("27.00"),
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                for (path, response) in
+                    [("create_session", CREATE), ("bind_session", bind_response)]
+                {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let mut socket = BufReader::new(socket);
+                    let mut line = String::new();
+                    socket.read_line(&mut line).await.unwrap();
+                    assert!(line.starts_with(&format!("POST /{path}.txt?")));
+                    let mut length = 0;
+                    loop {
+                        line.clear();
+                        assert!(socket.read_line(&mut line).await.unwrap() > 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some(value) = line.strip_prefix("content-length:") {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                    let mut body = vec![0; length];
+                    socket.read_exact(&mut body).await.unwrap();
+                    if path == "bind_session" {
+                        let body = std::str::from_utf8(&body).unwrap();
+                        assert!(
+                            body.split('&')
+                                .any(|param| param == "LS_session=test-session")
+                        );
+                        assert!(body.split('&').any(|param| param == "LS_idle_millis=5000"));
+                    }
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                        response.len(),
+                    );
+                    socket
+                        .get_mut()
+                        .write_all(response.as_bytes())
+                        .await
+                        .unwrap();
+                }
+            });
+            let client = Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(2))
+                .build()
+                .unwrap();
+            let value = fetch_lightstreamer_snapshot(&client, &endpoint, "NODE3000005", "Value")
+                .await
+                .unwrap();
+            assert_eq!(value.as_deref(), expected);
+            server.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn rejects_protocol_errors_and_malformed_polls() {
+        for payload in [
+            "CONERR,1,Connection rejected\r\nLOOP,0\r\n",
+            "REQERR,1,17,Invalid item\r\nLOOP,0\r\n",
+            "END,41,Session expired\r\n",
+            "U,1,1\r\nLOOP,0\r\n",
+            "LOOP,invalid\r\n",
+            "<html>unexpected response</html>",
+        ] {
+            assert!(parse_lightstreamer_poll(payload).is_err(), "{payload:?}");
+        }
     }
 
     #[test]

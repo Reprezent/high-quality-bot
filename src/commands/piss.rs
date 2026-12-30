@@ -33,8 +33,9 @@ fn fill_status_label(percentage: f64) -> &'static str {
 /// Fetch the current ISS urine tank fill level from the public telemetry stream.
 #[poise::command(slash_command, rename = "piss")]
 pub async fn piss(ctx: Context<'_>) -> Result<()> {
+    ctx.defer().await?;
     match iss_telemetry::fetch_iss_urine_telemetry().await {
-        Ok(telemetry) => {
+        Ok(Some(telemetry)) => {
             if telemetry.signal_acquired {
                 ctx.say(format!(
                     "🧑‍🚀🚽 **ISS Water & Waste Status**\n\
@@ -60,6 +61,13 @@ pub async fn piss(ctx: Context<'_>) -> Result<()> {
                 )
                 .await?;
             };
+        }
+        Ok(None) => {
+            ctx.say(
+                "🧑‍🚀🚽 **ISS Water & Waste Status**\n\
+                ⚠️ No current readings from the ISS telemetry feed.",
+            )
+            .await?;
         }
         Err(error) => {
             tracing::warn!(error = ?error, "failed to fetch ISS urine telemetry");
