@@ -11,7 +11,7 @@ A Discord bot written in Rust that runs World of Warcraft simulations via slash 
 | `/status <run-id>` | Check the current status of a simulation run by its UUID. |
 | `/health` | Check if the bot can reach PostgreSQL and the wowsims async API. |
 | `/dailies` | Show when World of Warcraft US realm dailies reset next. |
-| `/piss` | Fetch the current ISS urine tank fill level from the public ISS telemetry stream. |
+| `/piss` | Fetch the current ISS urine tank fill level from the public ISS telemetry stream, or report when readings are unavailable. |
 | `/pisstory [hours]` | Show recent ISS water and waste telemetry as a graph. |
 | `/pisscribe <channel> <period>` | Post a new 24-hour `/pisstory` graph periodically. Periods use `h`, `d`, or `w` (for example, `2h` or `1w 2d`) and must be at least one hour. Requires Manage Server. |
 | `/warcraftlogs track <channel> [guild_link] [guild] [server] [region] [section]` | Post new public reports and boss kills for a Warcraft Logs guild. Requires Manage Server. |
